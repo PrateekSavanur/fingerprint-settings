@@ -1,0 +1,387 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Fingerprint settings: add, test and remove fingerprints through fprintd."""
+import os
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.PrateekSavanur.FingerprintSettings"
+BUS_NAME = "net.reactivated.Fprint"
+MANAGER_PATH = "/net/reactivated/Fprint/Manager"
+MANAGER = BUS_NAME + ".Manager"
+DEVICE = BUS_NAME + ".Device"
+# Long enough for a password prompt, or for the driver to notice a cancel.
+CALL_TIMEOUT_MS = 300_000
+
+FINGERS = {
+    f"{side}-{name}": f"{side.capitalize()} {name.replace('-', ' ')}"
+    for side in ("right", "left")
+    for name in ("index-finger", "thumb", "middle-finger", "ring-finger", "little-finger")
+}
+
+ENROLL_HINTS = {
+    "enroll-stage-passed": "Good. Lift your finger, then touch again",
+    "enroll-retry-scan": "That scan wasn't clear. Try again",
+    "enroll-swipe-too-short": "Too short. Hold your finger a little longer",
+    "enroll-too-fast": "Too fast. Hold your finger a little longer",
+    "enroll-finger-not-centered": "Centre your finger on the sensor",
+    "enroll-remove-and-retry": "Lift your finger, then touch again",
+}
+ENROLL_ERRORS = {
+    "enroll-data-full": "The reader's storage is full. Remove a fingerprint first.",
+    "enroll-duplicate": "This finger is already added.",
+    "enroll-disconnected": "The reader was disconnected.",
+}
+ERRORS = {
+    "PermissionDenied": "Permission was not given.",
+    "AlreadyInUse": "The reader is busy. Try again in a few seconds.",
+    "NoSuchDevice": "No fingerprint reader was found.",
+    "NoEnrolledPrints": "No fingerprints have been added yet.",
+}
+
+
+def error_name(err):
+    return (Gio.DBusError.get_remote_error(err) or "").rsplit(".", 1)[-1]
+
+
+def error_text(err):
+    if error_name(err) in ERRORS:
+        return ERRORS[error_name(err)]
+    Gio.DBusError.strip_remote_error(err)
+    return err.message
+
+
+def run(gen):
+    """Drive a generator whose yields are functions taking a done(value, error) callback."""
+
+    def step(value=None, err=None):
+        try:
+            wait = gen.throw(err) if err else gen.send(value)
+        except StopIteration:
+            return
+        wait(step)
+
+    step()
+
+
+class Reader:
+    """Asynchronous access to the default fprintd device."""
+
+    def __init__(self, bus):
+        self.bus = bus
+
+    def call(self, path, iface, method, args=None):
+        def start(done):
+            def finished(bus, res):
+                try:
+                    value = bus.call_finish(res).unpack()
+                except GLib.Error as err:
+                    done(None, err)
+                else:
+                    done(value)
+
+            self.bus.call(BUS_NAME, path, iface, method, args, None,
+                          Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
+                          CALL_TIMEOUT_MS, None, finished)
+
+        return start
+
+    def find(self):
+        return self.call(MANAGER_PATH, MANAGER, "GetDefaultDevice")
+
+    def device(self, path, method, arg=None):
+        args = None if arg is None else GLib.Variant("(s)", (arg,))
+        return self.call(path, DEVICE, method, args)
+
+    def stages(self, path):
+        return self.call(path, "org.freedesktop.DBus.Properties", "Get",
+                         GLib.Variant("(ss)", (DEVICE, "num-enroll-stages")))
+
+
+class ScanDialog(Adw.Dialog):
+    """Shows an enrollment or a test, and queues reader events for it."""
+
+    def __init__(self, title, enrolling):
+        super().__init__(title=title, content_width=340, can_close=False)
+        self.enrolling = enrolling
+        self.cancelled = False
+        self.finished = False
+        self.events = []
+        self.waiter = None
+
+        self.page = Adw.StatusPage(icon_name="auth-fingerprint-symbolic", title="Getting ready…")
+        self.bar = Gtk.ProgressBar(margin_start=24, margin_end=24, visible=enrolling)
+        self.button = Gtk.Button(label="Cancel", halign=Gtk.Align.CENTER, margin_top=18,
+                                 margin_bottom=24, css_classes=["pill"])
+        self.button.connect("clicked", self.on_button)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for child in (self.page, self.bar, self.button):
+            box.append(child)
+        self.set_child(box)
+        self.connect("close-attempt", self.on_button)
+
+    def on_button(self, *_):
+        if self.finished:
+            self.force_close()
+        elif not self.cancelled:
+            self.cancelled = True
+            self.button.set_sensitive(False)
+            # Some drivers only notice a cancel between scans.
+            self.show("Cancelling…", "If this takes a while, touch the sensor once")
+            self.push(("cancelled", True))
+
+    def show(self, title, detail=""):
+        self.page.set_title(title)
+        self.page.set_description(detail)
+
+    def finish(self, title, detail=""):
+        self.finished = True
+        self.show(title, detail)
+        self.button.set_label("Close")
+        self.button.set_sensitive(True)
+
+    def push(self, event):
+        self.events.append(event)
+        self.deliver()
+
+    def next_event(self, done):
+        self.waiter = done
+        self.deliver()
+
+    def deliver(self):
+        if self.waiter and self.events:
+            waiter, self.waiter = self.waiter, None
+            waiter(self.events.pop(0))
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, bus):
+        super().__init__(application=app, title="Fingerprints", default_width=440,
+                         default_height=520)
+        self.reader = Reader(bus)
+        self.user = GLib.get_user_name()
+        self.rows = []
+        self.available = []
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+        page = Adw.PreferencesPage()
+        self.toasts.set_child(page)
+
+        self.enrolled = Adw.PreferencesGroup(
+            title="Your fingerprints", description="Any of these can unlock the lock screen")
+        self.test_button = Gtk.Button(label="Test", valign=Gtk.Align.CENTER, sensitive=False)
+        self.test_button.connect("clicked", lambda *_: run(self.test()))
+        self.enrolled.set_header_suffix(self.test_button)
+        page.add(self.enrolled)
+
+        self.add_group = Adw.PreferencesGroup(title="Add a fingerprint", sensitive=False)
+        self.choice = Adw.ComboRow(title="Finger")
+        self.add_button = Gtk.Button(label="Add", valign=Gtk.Align.CENTER,
+                                     css_classes=["suggested-action"])
+        self.add_button.connect("clicked", self.on_add)
+        self.choice.add_suffix(self.add_button)
+        self.add_group.add(self.choice)
+        page.add(self.add_group)
+
+        run(self.refresh())
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
+
+    # ---- list ----
+
+    def refresh(self):
+        try:
+            (path,) = yield self.reader.find()
+            try:
+                (fingers,) = yield self.reader.device(path, "ListEnrolledFingers", self.user)
+            except GLib.Error as err:
+                if error_name(err) != "NoEnrolledPrints":
+                    raise
+                fingers = []
+        except GLib.Error as err:
+            self.show_fingers([], error_text(err))
+            self.add_group.set_sensitive(False)
+            return
+        self.show_fingers(fingers, "No fingerprints added yet")
+        self.add_group.set_sensitive(bool(self.available))
+
+    def show_fingers(self, fingers, empty_text):
+        for row in self.rows:
+            self.enrolled.remove(row)
+        self.rows = []
+        for finger in fingers:
+            row = Adw.ActionRow(title=FINGERS.get(finger, finger))
+            row.add_prefix(Gtk.Image(icon_name="auth-fingerprint-symbolic"))
+            button = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Remove", css_classes=["flat"])
+            button.connect("clicked", lambda _b, f=finger: self.confirm_remove(f))
+            row.add_suffix(button)
+            self.rows.append(row)
+        if not fingers:
+            self.rows.append(Adw.ActionRow(title=GLib.markup_escape_text(empty_text),
+                                           css_classes=["dim-label"]))
+        for row in self.rows:
+            self.enrolled.add(row)
+        self.test_button.set_sensitive(bool(fingers))
+        self.available = [f for f in FINGERS if f not in fingers]
+        self.choice.set_model(Gtk.StringList.new([FINGERS[f] for f in self.available]))
+
+    # ---- add and test ----
+
+    def on_add(self, *_):
+        index = self.choice.get_selected()
+        if index < len(self.available):
+            run(self.enroll(self.available[index]))
+
+    def enroll(self, finger):
+        dialog = ScanDialog(FINGERS[finger], enrolling=True)
+        passed = 0
+
+        def prepare(path):
+            nonlocal stages
+            (stages,) = yield self.reader.stages(path)
+
+        def on_event(result, done):
+            nonlocal passed
+            if result == "enroll-stage-passed":
+                passed += 1
+                dialog.bar.set_fraction(min(passed / max(stages, 1), 1))
+            if not done:
+                dialog.show("Touch the sensor", ENROLL_HINTS.get(result, "Try again"))
+            elif result == "enroll-completed":
+                dialog.bar.set_fraction(1)
+                dialog.finish("Fingerprint added")
+            else:
+                dialog.finish("Couldn't add fingerprint",
+                              ENROLL_ERRORS.get(result, "Please try again."))
+
+        stages = 10
+        yield from self.scan(dialog, "Enroll", finger, prepare, on_event,
+                             "Touch and lift your finger repeatedly, moving it slightly each time")
+        yield from self.refresh()
+
+    def test(self):
+        dialog = ScanDialog("Test", enrolling=False)
+
+        def on_event(result, done):
+            if result == "verify-match":
+                dialog.finish("Recognised", "This finger can unlock the lock screen")
+            elif result == "verify-no-match":
+                dialog.finish("Not recognised", "This finger can't unlock the lock screen")
+            elif done:
+                dialog.finish("Test failed", "Please try again.")
+            else:
+                dialog.show("Touch the sensor", "No clear scan yet. Try again")
+
+        yield from self.scan(dialog, "Verify", "any", None, on_event,
+                             "Try an added finger, then one you haven't added")
+
+    def scan(self, dialog, action, finger, prepare, on_event, hint):
+        """Claim the reader, run Enroll or Verify until it ends, then always release it."""
+        dialog.present(self)
+        bus = self.reader.bus
+        path = subscription = None
+        claimed = started = False
+        outcome = failure = None
+        try:
+            (path,) = yield self.reader.find()
+            yield self.reader.device(path, "Claim", self.user)
+            claimed = True
+            if prepare:
+                yield from prepare(path)
+            subscription = bus.signal_subscribe(
+                BUS_NAME, DEVICE, action + "Status", path, None, Gio.DBusSignalFlags.NONE,
+                lambda _c, _s, _p, _i, _n, params: dialog.push(params.unpack()))
+            if not dialog.cancelled:
+                yield self.reader.device(path, action + "Start", finger)
+                started = True
+            if not dialog.cancelled:
+                dialog.show("Touch the sensor", hint)
+            while not dialog.cancelled:
+                event = yield dialog.next_event
+                if dialog.cancelled:
+                    break
+                if event[1]:
+                    outcome = event
+                    break
+                on_event(*event)
+        except GLib.Error as err:
+            failure = error_text(err)
+        if subscription is not None:
+            bus.signal_unsubscribe(subscription)
+        for needed, method in ((started, action + "Stop"), (claimed, "Release")):
+            if needed:
+                try:
+                    yield self.reader.device(path, method)
+                except GLib.Error as err:
+                    print(f"{method}: {err.message}")
+        # Report only now, so the reader is free again if the user retries at once.
+        if dialog.cancelled:
+            dialog.force_close()
+        elif failure is not None:
+            dialog.finish("Something went wrong", GLib.markup_escape_text(failure))
+        else:
+            on_event(*outcome)
+
+    # ---- remove ----
+
+    def confirm_remove(self, finger):
+        last = len(self.rows) == 1
+        dialog = Adw.AlertDialog(
+            heading=f"Remove {FINGERS.get(finger, finger).lower()}?",
+            body="You'll need your password to unlock until you add another one."
+            if last else "It will no longer unlock the lock screen.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("remove", "Remove")
+        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", lambda _d, r: run(self.remove_finger(finger))
+                       if r == "remove" else None)
+        dialog.present(self)
+
+    def remove_finger(self, finger):
+        path = None
+        claimed = False
+        self.enrolled.set_sensitive(False)
+        self.add_group.set_sensitive(False)
+        try:
+            (path,) = yield self.reader.find()
+            yield self.reader.device(path, "Claim", self.user)
+            claimed = True
+            yield self.reader.device(path, "DeleteEnrolledFinger", finger)
+            self.toast(f"{FINGERS.get(finger, finger)} removed")
+        except GLib.Error as err:
+            self.toast(error_text(err))
+        if claimed:
+            try:
+                yield self.reader.device(path, "Release")
+            except GLib.Error as err:
+                print(f"Release: {err.message}")
+        self.enrolled.set_sensitive(True)
+        yield from self.refresh()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        window = self.get_active_window()
+        if not window:
+            # The test suite runs against a fake service on the session bus.
+            kind = (Gio.BusType.SESSION if os.environ.get("FINGERPRINT_SETTINGS_TEST")
+                    else Gio.BusType.SYSTEM)
+            window = Window(self, Gio.bus_get_sync(kind))
+        window.present()
+
+
+if __name__ == "__main__":
+    App().run()

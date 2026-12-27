@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprints
+Comment=Add, test and remove fingerprints
+Exec=@BINDIR@/fingerprint-settings
+Icon=auth-fingerprint-symbolic
+Categories=Settings;
+Keywords=fingerprint;biometric;unlock;fprint;
+StartupNotify=true
