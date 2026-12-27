@@ -10,9 +10,11 @@ It talks to [fprintd](https://fprint.freedesktop.org/) over D-Bus, so your
 reader has to work with fprintd first. If `fprintd-enroll` works in a terminal,
 this should too.
 
-> **Status: new.** The automated tests use a fake fprintd. The only real reader
-> it has been opened with so far is a Synaptics `06cb:00e7`, using the
+> **Status: new.** Adding a finger is confirmed on one real reader, a Synaptics
+> `06cb:00e7` with the
 > [fpdrv](https://github.com/HansHoogerwerf/synaptics-00e7-fpdrv) driver.
+> Everything else is covered by automated tests against a fake fprintd. Reports
+> from other readers are welcome.
 
 ## Requirements
 
